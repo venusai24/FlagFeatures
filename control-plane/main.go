@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"     // <--- ADD THIS
+	"time"   // <--- ADD THIS
 
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/nats-io/nats.go"
@@ -45,34 +47,44 @@ var (
 	nc *nats.Conn
 )
 
-func initSystem() {
-	var err error
-
-	// A. Connect to NATS (The Propagation Bus)
-	nc, err = nats.Connect(nats.DefaultURL)
-	if err != nil {
-		log.Fatalf("Error connecting to NATS: %v", err)
+// Helper for Env Vars
+func getEnv(key, fallback string) string {
+	if value, ok := os.LookupEnv(key); ok {
+		return value
 	}
-	log.Println("Connected to NATS")
-
-	// B. Connect to SQLite (The Source of Truth)
-	db, err = sql.Open("sqlite3", "./flags.db")
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	// Create Table
-	query := `
-	CREATE TABLE IF NOT EXISTS flags (
-		key TEXT PRIMARY KEY,
-		version INTEGER DEFAULT 1,
-		data TEXT NOT NULL
-	);`
-	if _, err := db.Exec(query); err != nil {
-		log.Fatal(err)
-	}
+	return fallback
 }
 
+func initSystem() {
+	var err error
+	
+	// 1. Connect to NATS (With Retry Logic)
+	natsURL := getEnv("NATS_URL", nats.DefaultURL)
+	log.Printf("🔌 Connecting to NATS at %s...", natsURL)
+
+	for i := 0; i < 10; i++ {
+		nc, err = nats.Connect(natsURL)
+		if err == nil {
+			break
+		}
+		log.Printf("⏳ NATS not ready yet... retrying (%d/10)", i+1)
+		time.Sleep(2 * time.Second)
+	}
+	
+	if err != nil {
+		log.Fatal("❌ NATS Error: Could not connect after retries")
+	}
+	log.Println("✅ Connected to NATS")
+	
+	// 2. Connect to Database
+	// We use /app/flags.db because that is where we mount it in Docker
+	dbPath := getEnv("DB_PATH", "./flags.db") 
+	db, err = sql.Open("sqlite3", dbPath)
+	if err != nil { log.Fatal("DB Error:", err) }
+
+	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS flags (key TEXT PRIMARY KEY, version INTEGER DEFAULT 1, data TEXT NOT NULL);`)
+	if err != nil { log.Fatal("Table Error:", err) }
+}
 // --- 3. Core Logic: Strong Writes ---
 
 func createFlagHandler(w http.ResponseWriter, r *http.Request) {
@@ -171,10 +183,9 @@ func getFlagHandler(w http.ResponseWriter, r *http.Request) {
 
 func main() {
 	initSystem()
-	http.HandleFunc("/flags/create", createFlagHandler) // POST
-	http.HandleFunc("/flags/update", updateFlagHandler) // POST (acting as PUT)
-	http.HandleFunc("/flags/get", getFlagHandler)       // GET
-
-	fmt.Println("Control Plane running on :8080...")
+	http.HandleFunc("/flags/create", createFlagHandler)
+	http.HandleFunc("/flags/update", updateFlagHandler)
+	http.HandleFunc("/flags/get", getFlagHandler)
+	fmt.Println("🚀 Control Plane running on :8080...")
 	log.Fatal(http.ListenAndServe(":8080", nil))
 }
